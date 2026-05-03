@@ -89,6 +89,12 @@ loop back to 第一行
 
 ## 3. 你接下來要做的事（依序）
 
+> 💡 **要交接給工程師處理 R2 部分？** 直接給他這個連結，所有步驟 + onboarding 都在那：
+> 👉 **https://github.com/garyyang1001/ohya-payload/pull/3**
+>
+> Gary 自己要傳給工程師的 credentials checklist + 訊息範本：
+> `~/workspace/ohya/PRIVATE-engineer-onboarding-message.md`（不入 git）
+
 ### 立刻做（解卡點）
 
 1. **申請 Cloudflare R2 帳號**
