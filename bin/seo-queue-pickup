@@ -1,0 +1,241 @@
+#!/Users/garyyang/clients/ohya/venv/bin/python
+"""seo-queue-pickup — 掃 seo_os.tasks 中 status=pending 的，派工給對應 agent.
+
+Closed-loop spec ref: §3.2 + §7 (queue pickup)
+
+Usage:
+  seo-queue-pickup list                  # 看 pending 但不派
+  seo-queue-pickup dispatch [--limit N]  # 拿前 N 個 pending 派出去（按 priority + age 排序）
+  seo-queue-pickup status <task_id>      # 看單一 task 現況
+
+Design:
+  - 每個 task 派工前先 atomic UPDATE status pending → running（避免 race）
+  - subprocess 跑 hermes profile：
+      HERMES_HOME=/Users/garyyang/clients/ohya \
+        /Users/garyyang/.hermes/hermes-agent/venv/bin/python \
+        -m hermes_cli.main --profile <agent> chat --max-turns 120 --yolo \
+        -q "<prompt>"
+  - 子 agent 跑完後寫 workflow_events
+  - 不會自動 mark done — 由 sub-agent 自己標（或 Gary）
+
+Safety:
+  - Read seo_os.tasks (where status=pending)
+  - Update seo_os.tasks status (pending → running)
+  - INSERT workflow_events (agent_dispatched)
+  - Spawn sub-agent process (article-editor / link-finder / etc.)
+  - 不直接 production write、不直接 deploy、不 git push
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path("/Users/garyyang/clients/ohya")
+sys.path.insert(0, str(ROOT / "lib"))
+import seo_os_db  # noqa: E402
+
+HERMES_PYTHON = "/Users/garyyang/.hermes/hermes-agent/venv/bin/python"
+HERMES_HOME_BASE = "/Users/garyyang/clients/ohya"
+
+PRIORITY_ORDER = {"urgent": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def fetch_pending_tasks(limit: int) -> list[dict]:
+    rows = seo_os_db.query_json(
+        """
+        SELECT id, type, status, priority, slug, assigned_agent, input_summary, metadata, created_at
+        FROM seo_os.tasks
+        WHERE status = 'pending' AND assigned_agent IS NOT NULL
+        ORDER BY
+          CASE priority
+            WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
+            WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4
+          END,
+          created_at ASC
+        LIMIT %s
+        """,
+        [limit],
+    )
+    return rows
+
+
+def claim_task(task_id) -> bool:
+    """Atomic UPDATE pending → running. Returns True if claimed."""
+    rows = seo_os_db.query_json(
+        """
+        UPDATE seo_os.tasks
+        SET status = 'running', updated_at = now()
+        WHERE id = %s AND status = 'pending'
+        RETURNING id
+        """,
+        [task_id],
+    )
+    return bool(rows)
+
+
+def build_prompt_for_task(task: dict) -> str:
+    """Generate prompt instructions for sub-agent, based on task type."""
+    slug = task.get("slug")
+    task_type = task.get("type")
+    summary = task.get("input_summary", "")
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+
+    common_footer = (
+        f"\n\n# Task tracking\n"
+        f"task_id: {task['id']}\n"
+        f"type: {task_type}\n"
+        f"slug: {slug}\n"
+        f"完成後請：\n"
+        f"  1. 寫 audit/patch/fix artifact 進 seo_os.artifacts\n"
+        f"  2. 寫 workflow_event task_completed\n"
+        f"  3. 標 task.status=done\n"
+        f"禁止：production write / publish / deploy / git push / Zeabur env / secret 輸出"
+    )
+
+    if task_type == "refresh":
+        return (
+            f"對 slug=`{slug}` 跑舊文 audit + 修改方案，產 audit-report.md + patch-plan.json + fix-queue.json artifact。"
+            f"summary: {summary}{common_footer}"
+        )
+    if task_type == "audit":
+        return f"對 slug=`{slug}` 跑舊文 audit，產 audit-report 與 patch-plan。{common_footer}"
+    if task_type == "internal_link_fix":
+        return f"對 slug=`{slug}` 找內部相關文章建議內鏈插入位置，產 link-suggestions.json artifact。{common_footer}"
+    if task_type == "cannibalization_scan":
+        return f"對 slug=`{slug}` 掃 keyword cannibalization，找出跟它打架的其他文章，產 cannibalization-report.json。{common_footer}"
+    if task_type == "cms_draft":
+        patch_path = metadata.get("patch_plan_path", "(see metadata.patch_plan_artifact_id)")
+        post_id = task.get("payload_post_id") or "(new draft)"
+        return (
+            f"從 patch_plan {patch_path} 拿出建議內容變更，寫進 Payload draft（post id={post_id}, slug=`{slug}`）。"
+            f"用 ~/.credentials/payload-admin.env 載入 Payload credential 跑 login 拿 JWT。"
+            f"_status 必須 = 'draft'，禁止 publish。寫完回傳 admin URL + preview URL。"
+            f"{common_footer}"
+        )
+    return f"處理 task type={task_type} slug={slug}。{summary}{common_footer}"
+
+
+def dispatch_one(task: dict, dry_run: bool) -> dict:
+    agent = task["assigned_agent"]
+    task_id = task["id"]
+    prompt = build_prompt_for_task(task)
+
+    if dry_run:
+        return {"task_id": str(task_id), "agent": agent, "dry_run": True, "prompt_preview": prompt[:200]}
+
+    if not claim_task(task_id):
+        return {"task_id": str(task_id), "claimed": False, "reason": "already not pending (raced or already dispatched)"}
+
+    seo_os_db.execute(
+        """
+        INSERT INTO seo_os.workflow_events
+            (task_id, event_type, actor_type, actor_id, message, metadata)
+        VALUES (%s, 'agent_dispatched', 'system', 'seo-queue-pickup', %s, %s::jsonb)
+        """,
+        [
+            task_id,
+            f"dispatched to {agent} for {task['type']} on {task.get('slug')}",
+            json.dumps({"agent": agent, "task_type": task["type"]}),
+        ],
+    )
+
+    # Spawn sub-agent — non-blocking (fire-and-forget). Sub-agent self-tracks completion.
+    cmd = [
+        HERMES_PYTHON, "-m", "hermes_cli.main",
+        "--profile", agent,
+        "chat", "--max-turns", "120", "--yolo",
+        "-q", prompt,
+    ]
+    env = {
+        "HERMES_HOME": HERMES_HOME_BASE,
+        "PATH": "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
+    }
+    # Write stdout/stderr to logs for traceability
+    log_dir = Path(HERMES_HOME_BASE) / "profiles" / agent / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"queue-pickup-{task_id}.log"
+    log_f = open(log_path, "w")
+
+    proc = subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+    return {
+        "task_id": str(task_id),
+        "agent": agent,
+        "task_type": task["type"],
+        "slug": task.get("slug"),
+        "spawned_pid": proc.pid,
+        "log_path": str(log_path),
+        "claimed": True,
+    }
+
+
+def cmd_list(args):
+    rows = fetch_pending_tasks(args.limit)
+    print(json.dumps({
+        "ok": True, "pending_count": len(rows),
+        "tasks": [
+            {"id": str(r["id"]), "type": r["type"], "priority": r["priority"],
+             "slug": r.get("slug"), "agent": r.get("assigned_agent"),
+             "summary": r.get("input_summary"), "created_at": r.get("created_at")}
+            for r in rows
+        ],
+        "secret_redacted": True,
+    }, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_dispatch(args):
+    rows = fetch_pending_tasks(args.limit)
+    results = []
+    for r in rows:
+        try:
+            results.append(dispatch_one(r, args.dry_run))
+        except Exception as e:
+            results.append({"task_id": str(r["id"]), "ok": False, "error": str(e)})
+    print(json.dumps({
+        "ok": True, "dispatched_count": sum(1 for x in results if x.get("claimed")),
+        "results": results, "secret_redacted": True,
+    }, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_status(args):
+    rows = seo_os_db.query_json(
+        """
+        SELECT t.id, t.type, t.status, t.priority, t.slug, t.assigned_agent, t.created_at, t.updated_at,
+               (SELECT count(*) FROM seo_os.artifacts a WHERE a.task_id = t.id) AS artifact_count,
+               (SELECT count(*) FROM seo_os.workflow_events e WHERE e.task_id = t.id) AS event_count
+        FROM seo_os.tasks t
+        WHERE t.id = %s
+        """,
+        [args.task_id],
+    )
+    if not rows:
+        print(json.dumps({"ok": False, "error": "task not found"}, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "task": rows[0], "secret_redacted": True}, ensure_ascii=False, indent=2, default=str))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    ls = sp.add_parser("list")
+    ls.add_argument("--limit", type=int, default=20)
+    ls.set_defaults(func=cmd_list)
+
+    dp = sp.add_parser("dispatch")
+    dp.add_argument("--limit", type=int, default=5, help="一次最多派幾個（避免一次淹爆）")
+    dp.add_argument("--dry-run", action="store_true")
+    dp.set_defaults(func=cmd_dispatch)
+
+    st = sp.add_parser("status")
+    st.add_argument("task_id")
+    st.set_defaults(func=cmd_status)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

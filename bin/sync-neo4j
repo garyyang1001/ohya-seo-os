@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#
+# sync-neo4j — 增量更新 ohya Neo4j 知識圖譜
+#
+# 用法:
+#   sync-neo4j add "https://ohya.co/blog/new-article/"
+#   sync-neo4j remove "https://ohya.co/blog/old-article/"
+#   sync-neo4j refresh "https://ohya.co/blog/updated-article/"
+#   sync-neo4j full                    # 重新抓全站
+#   sync-neo4j status                  # 顯示 Neo4j 目前狀態
+#
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+NEO4J_QUERY="$BIN_DIR/neo4j-query"
+SCRAPE_ARTICLE="$BIN_DIR/scrape-article"
+
+case "${1:-}" in
+  add|refresh)
+    URL="$2"
+    echo "[sync] Scraping: $URL"
+    "$SCRAPE_ARTICLE" "$URL"
+    echo "[sync] Done."
+    ;;
+
+  remove)
+    URL="$2"
+    echo "[sync] Removing: $URL"
+    $NEO4J_QUERY "
+      MATCH (a:Article {url: '$URL'})
+      OPTIONAL MATCH (a)-[r]-()
+      DELETE r, a
+    "
+    echo "[sync] Article removed from Neo4j."
+    ;;
+
+  full)
+    echo "[sync] Full re-scrape from Payload API..."
+    echo "[sync] Step 1: Clear Neo4j"
+    $NEO4J_QUERY "MATCH (n) DETACH DELETE n"
+    echo "[sync] Step 2: Scrape all posts"
+    "$SCRAPE_ARTICLE" --all
+    echo "[sync] Full sync complete."
+    ;;
+
+  status)
+    "$SCRAPE_ARTICLE" --status
+    ;;
+
+  *)
+    echo "Usage: sync-neo4j {add|remove|refresh|full|status} [url]"
+    exit 1
+    ;;
+esac

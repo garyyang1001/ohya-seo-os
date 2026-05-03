@@ -1,0 +1,55 @@
+# Secrets
+.env
+.env.local
+.env.production
+.env.*.local
+**/credentials/
+**/*-token.json
+**/payload-admin*.env
+**/payload-admin*.json
+auth.json
+auth.json.bak*
+
+# Hermes runtime state (per-profile, not source-tracked)
+profiles/*/sessions/
+profiles/*/memories/
+profiles/*/logs/
+profiles/*/cache/
+profiles/*/sandboxes/
+profiles/*/state.db*
+profiles/*/auth.lock
+profiles/*/gateway.lock
+profiles/*/gateway.pid
+profiles/*/gateway_state.json
+profiles/*/cron/jobs.json
+profiles/*/cron/.tick.lock
+profiles/*/cron/output/
+profiles/*/processes.json
+profiles/*/.skills_prompt_snapshot.json
+profiles/*/context_length_cache.yaml
+profiles/*/byterover/
+
+# Backups
+data/seo-os/backups/
+*.tar.gz
+*.dump
+*.sql.bak
+
+# Generated outputs
+priority-scans/
+*.tmp
+/tmp/
+
+# venv / node
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp

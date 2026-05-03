@@ -1,0 +1,257 @@
+#!/Users/garyyang/clients/ohya/venv/bin/python
+"""seo-performance-snapshot — 拉 GSC 28d/90d 數據寫入 seo_os.performance_snapshots.
+
+Usage:
+  seo-performance-snapshot <slug> [--url URL] [--dry-run]
+  seo-performance-snapshot --all-from-lifecycle [--limit N] [--dry-run]
+
+Safety:
+  - Read-only against GSC API.
+  - INSERT to local seo_os.performance_snapshots only (no production write).
+  - Never prints DB URI / OAuth token / secrets.
+  - Uses UNIQUE(slug, snapshot_date, period_days, source) for idempotency.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path('/Users/garyyang/clients/ohya')
+sys.path.insert(0, str(ROOT / 'lib'))
+import seo_os_db  # noqa: E402
+
+try:
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+except ImportError:
+    print("ERROR: missing deps. run: ohya/venv/bin/pip install google-api-python-client google-auth-oauthlib", file=sys.stderr)
+    sys.exit(1)
+
+TOKEN_FILE = os.path.expanduser("~/.credentials/gsc-token.json")
+SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
+SITE_URL = "https://ohya.co/"
+
+
+def get_gsc_service():
+    if not os.path.exists(TOKEN_FILE):
+        raise RuntimeError(f"GSC token not found at {TOKEN_FILE}; run gsc-query --auth first")
+    creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            with open(TOKEN_FILE, "w") as f:
+                f.write(creds.to_json())
+            os.chmod(TOKEN_FILE, 0o600)
+        else:
+            raise RuntimeError("GSC creds invalid; run gsc-query --auth")
+    return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
+
+
+def _query_gsc_for_url(svc, page_url: str, start: str, end: str) -> dict | None:
+    body = {
+        "startDate": start, "endDate": end,
+        "dimensions": ["page"],
+        "dimensionFilterGroups": [{"filters": [{"dimension": "page", "operator": "equals", "expression": page_url}]}],
+        "rowLimit": 1,
+    }
+    resp = svc.searchanalytics().query(siteUrl=SITE_URL, body=body).execute()
+    rows = resp.get("rows", [])
+    if not rows:
+        return None
+    r = rows[0]
+    return {
+        "clicks": int(r.get("clicks", 0)),
+        "impressions": int(r.get("impressions", 0)),
+        "ctr": float(r.get("ctr", 0.0)),
+        "avg_position": float(r.get("position", 0.0)),
+    }
+
+
+def query_gsc(svc, page_url: str, period_days: int) -> dict:
+    end = date.today() - timedelta(days=2)
+    start = end - timedelta(days=period_days - 1)
+    # GSC URL filter is exact match. Article URLs from Neo4j may have trailing slash
+    # but GSC may index the canonical (no-slash) variant or vice versa. Try both.
+    no_slash = page_url.rstrip("/")
+    with_slash = no_slash + "/"
+    best = None
+    for variant in (no_slash, with_slash):
+        r = _query_gsc_for_url(svc, variant, start.isoformat(), end.isoformat())
+        if r and (best is None or r["clicks"] > best["clicks"]):
+            best = r
+    if best is None:
+        return {"clicks": 0, "impressions": 0, "ctr": 0.0, "avg_position": 0.0, "no_data": True}
+    return {**best, "no_data": False}
+
+
+def classify_bucket(metrics_28d: dict, metrics_90d: dict, lifecycle_age_days: int | None) -> tuple[str, float]:
+    """Return (bucket, priority_score). Higher score = needs more attention."""
+    c28, i28, p28 = metrics_28d["clicks"], metrics_28d["impressions"], metrics_28d["avg_position"]
+    c90, i90 = metrics_90d["clicks"], metrics_90d["impressions"]
+
+    if lifecycle_age_days is not None and lifecycle_age_days < 30:
+        return "new", float(i28)
+
+    if i28 == 0 and i90 == 0:
+        return "zombie", 100.0  # no impressions at all
+
+    if i28 > 100 and c28 == 0:
+        return "stale", float(i28)
+
+    expected_28d_clicks = c90 / 90 * 28
+    if c28 > 0 and expected_28d_clicks > 5 and c28 / expected_28d_clicks < 0.7:
+        return "decaying", float(i28 - c28)
+
+    if 11 <= p28 <= 20:
+        return "almost_there", float(i28 * 2)
+
+    if p28 > 0 and p28 <= 10 and c28 > 0:
+        return "healthy", -float(c28)  # negative = low priority
+
+    if p28 > 30 or (p28 == 0 and i28 < 100):
+        return "unranked", float(i28)
+
+    return "needs_review", 0.0
+
+
+def upsert_snapshot(slug: str, url: str, period_days: int, metrics: dict,
+                     bucket: str, priority_score: float, deltas: dict, dry_run: bool):
+    payload = {
+        "slug": slug,
+        "url": url,
+        "snapshot_date": date.today().isoformat(),
+        "period_days": period_days,
+        "clicks": metrics["clicks"],
+        "impressions": metrics["impressions"],
+        "ctr": round(metrics["ctr"], 5) if metrics["ctr"] else None,
+        "avg_position": round(metrics["avg_position"], 3) if metrics["avg_position"] else None,
+        "clicks_delta": deltas.get("clicks_delta"),
+        "impressions_delta": deltas.get("impressions_delta"),
+        "position_delta": deltas.get("position_delta"),
+        "bucket": bucket,
+        "priority_score": round(priority_score, 3),
+        "source": "gsc",
+        "metadata": {"phase": "2.0", "helper_version": "v1"},
+    }
+    if dry_run:
+        return {"dry_run": True, "would_upsert": payload}
+
+    seo_os_db.execute(
+        """
+        INSERT INTO seo_os.performance_snapshots
+            (slug, url, snapshot_date, period_days, clicks, impressions, ctr, avg_position,
+             clicks_delta, impressions_delta, position_delta, bucket, priority_score, source, metadata)
+        VALUES (%(slug)s, %(url)s, %(snapshot_date)s, %(period_days)s, %(clicks)s, %(impressions)s,
+                %(ctr)s, %(avg_position)s, %(clicks_delta)s, %(impressions_delta)s, %(position_delta)s,
+                %(bucket)s, %(priority_score)s, %(source)s, %(metadata)s::jsonb)
+        ON CONFLICT (slug, snapshot_date, period_days, source) DO UPDATE SET
+            clicks=EXCLUDED.clicks, impressions=EXCLUDED.impressions, ctr=EXCLUDED.ctr,
+            avg_position=EXCLUDED.avg_position, clicks_delta=EXCLUDED.clicks_delta,
+            impressions_delta=EXCLUDED.impressions_delta, position_delta=EXCLUDED.position_delta,
+            bucket=EXCLUDED.bucket, priority_score=EXCLUDED.priority_score
+        """,
+        {**payload, "metadata": json.dumps(payload["metadata"])},
+    )
+    return {"dry_run": False, "upserted": True}
+
+
+def get_prior_metrics(slug: str, period_days: int) -> dict:
+    rows = seo_os_db.query_json(
+        """
+        SELECT clicks, impressions, avg_position
+        FROM seo_os.performance_snapshots
+        WHERE slug=%s AND period_days=%s AND source='gsc'
+        ORDER BY snapshot_date DESC LIMIT 1 OFFSET 1
+        """,
+        [slug, period_days],
+    )
+    return rows[0] if rows else {}
+
+
+def get_lifecycle_age(slug: str) -> int | None:
+    rows = seo_os_db.query_json(
+        "SELECT last_publish_at FROM seo_os.article_lifecycle WHERE slug=%s",
+        [slug],
+    )
+    if not rows or not rows[0].get("last_publish_at"):
+        return None
+    from datetime import datetime, timezone
+    pub = rows[0]["last_publish_at"]
+    if isinstance(pub, str):
+        pub = datetime.fromisoformat(pub.replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - pub).days
+
+
+def snapshot_one(slug: str, url: str, dry_run: bool) -> dict:
+    svc = get_gsc_service()
+    m28 = query_gsc(svc, url, 28)
+    m90 = query_gsc(svc, url, 90)
+    age_days = get_lifecycle_age(slug)
+    bucket, score = classify_bucket(m28, m90, age_days)
+
+    prior = get_prior_metrics(slug, 28)
+    deltas = {}
+    if prior:
+        deltas = {
+            "clicks_delta": m28["clicks"] - (prior.get("clicks") or 0),
+            "impressions_delta": m28["impressions"] - (prior.get("impressions") or 0),
+            "position_delta": round(m28["avg_position"] - float(prior.get("avg_position") or 0), 3) if m28["avg_position"] else None,
+        }
+
+    res28 = upsert_snapshot(slug, url, 28, m28, bucket, score, deltas, dry_run)
+    res90 = upsert_snapshot(slug, url, 90, m90, bucket, score, {}, dry_run)
+    return {
+        "slug": slug, "url": url,
+        "lifecycle_age_days": age_days,
+        "metrics_28d": m28, "metrics_90d": m90,
+        "bucket": bucket, "priority_score": round(score, 3),
+        "deltas": deltas,
+        "result_28d": res28, "result_90d": res90,
+        "secret_redacted": True,
+    }
+
+
+def cmd_one(args):
+    url = args.url or f"https://ohya.co/blog/{args.slug}"
+    out = snapshot_one(args.slug, url, args.dry_run)
+    print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_all(args):
+    rows = seo_os_db.query_json(
+        "SELECT slug, url FROM seo_os.article_lifecycle WHERE state IN ('published','monitoring','monitored') ORDER BY slug LIMIT %s",
+        [args.limit],
+    )
+    results = []
+    for r in rows:
+        url = r["url"] or f"https://ohya.co/blog/{r['slug']}"
+        try:
+            results.append(snapshot_one(r["slug"], url, args.dry_run))
+        except Exception as e:
+            results.append({"slug": r["slug"], "ok": False, "error": str(e)})
+    print(json.dumps({"count": len(results), "results": results, "secret_redacted": True}, ensure_ascii=False, indent=2, default=str))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sp = p.add_subparsers(dest="cmd", required=True)
+    o = sp.add_parser("one", help="snapshot one slug")
+    o.add_argument("slug")
+    o.add_argument("--url")
+    o.add_argument("--dry-run", action="store_true")
+    o.set_defaults(func=cmd_one)
+    a = sp.add_parser("all", help="snapshot all published articles in lifecycle")
+    a.add_argument("--limit", type=int, default=100)
+    a.add_argument("--dry-run", action="store_true")
+    a.set_defaults(func=cmd_all)
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

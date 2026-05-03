@@ -1,0 +1,262 @@
+#!/usr/bin/env python3.11
+"""
+md-to-gdoc — 把 markdown 轉 HTML 上傳 Google Drive
+
+Usage:
+  md-to-gdoc <path/to/file.md>
+  md-to-gdoc <path/to/file.md> --title "自訂標題"
+  md-to-gdoc <path/to/file.md> --folder-id FOLDER_ID
+  md-to-gdoc <path/to/file.md> --update-doc-id DOC_ID
+  md-to-gdoc <path/to/file.md> --json
+"""
+
+import sys, os, re, json, argparse, io
+from pathlib import Path
+
+try:
+    import markdown as md_lib
+except ImportError:
+    print("ERROR: missing markdown lib. run: python3.11 -m pip install markdown", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaIoBaseUpload
+    from googleapiclient.errors import HttpError
+except ImportError:
+    print("ERROR: missing google libs.", file=sys.stderr)
+    sys.exit(1)
+
+
+SCOPES = [
+    "https://www.googleapis.com/auth/webmasters.readonly",
+    "https://www.googleapis.com/auth/drive.file",
+]
+TOKEN_FILE = os.path.expanduser("~/.credentials/gsc-token.json")
+
+DEFAULT_FOLDER_ID = os.environ.get(
+    "MD_TO_GDOC_DEFAULT_FOLDER",
+    "1H8qkm4HnYJYQiu6OIHpuLD9xBtC8UI4A",
+)
+
+
+def get_drive_service():
+    if not os.path.exists(TOKEN_FILE):
+        print(f"ERROR: {TOKEN_FILE} not found. run: gsc-query --auth", file=sys.stderr)
+        sys.exit(2)
+    creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            with open(TOKEN_FILE, "w") as f:
+                f.write(creds.to_json())
+            os.chmod(TOKEN_FILE, 0o600)
+        else:
+            print("ERROR: credentials invalid. run: gsc-query --auth", file=sys.stderr)
+            sys.exit(3)
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+TREE_CHARS = ("├", "└", "│")
+
+
+def wrap_tree_art(md_text):
+    lines = md_text.split("\n")
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        in_tree = any(c in line for c in TREE_CHARS)
+        if not in_tree:
+            out.append(line)
+            i += 1
+            continue
+        header_line = None
+        if out:
+            prev = out[-1]
+            prev_stripped = prev.strip()
+            if prev_stripped and not re.match(
+                r"^(#{1,6}\s|[-*]\s|\d+\.\s|>\s|\||```|---|===)", prev_stripped
+            ):
+                header_line = out.pop()
+        block = []
+        if header_line is not None:
+            block.append(header_line)
+        while i < n and any(c in lines[i] for c in TREE_CHARS):
+            block.append(lines[i])
+            i += 1
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.append("```")
+        out.extend(block)
+        out.append("```")
+        if i < n and lines[i].strip() != "":
+            out.append("")
+    return "\n".join(out)
+
+
+def preprocess_markdown(md_text):
+    md_text = wrap_tree_art(md_text)
+    lines = md_text.split("\n")
+    out = []
+    in_code_fence = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_code_fence = not in_code_fence
+            out.append(line)
+            continue
+        out.append(line)
+        if in_code_fence:
+            continue
+        if i + 1 < len(lines):
+            nxt = lines[i + 1]
+            cur = line.strip()
+            nxt_stripped = nxt.strip()
+            nxt_is_bullet = bool(
+                re.match(r"^[-*]\s", nxt_stripped) or re.match(r"^\d+\.\s", nxt_stripped)
+            )
+            cur_is_empty = cur == ""
+            cur_is_bullet = bool(
+                re.match(r"^[-*]\s", cur) or re.match(r"^\d+\.\s", cur)
+            )
+            cur_is_hr = cur.startswith("---") or cur.startswith("===")
+            if nxt_is_bullet and not cur_is_empty and not cur_is_bullet and not cur_is_hr:
+                out.append("")
+    return "\n".join(out)
+
+
+def md_to_html(md_path):
+    with open(md_path, encoding="utf-8") as f:
+        md_text = f.read()
+    md_text = preprocess_markdown(md_text)
+    html_body = md_lib.markdown(
+        md_text,
+        extensions=["extra", "sane_lists", "smarty", "toc"],
+        output_format="html5",
+    )
+    html_full = f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>audit</title>
+<style>
+body {{ font-family: -apple-system, 'PingFang TC', 'Helvetica Neue', Arial, sans-serif; max-width: 860px; margin: 40px auto; padding: 0 20px; color: #222; line-height: 1.7; }}
+h1 {{ border-bottom: 2px solid #333; padding-bottom: 8px; }}
+h2 {{ border-bottom: 1px solid #ccc; padding-bottom: 4px; margin-top: 32px; }}
+h3 {{ color: #555; }}
+table {{ border-collapse: collapse; margin: 16px 0; width: 100%; }}
+th, td {{ border: 1px solid #ccc; padding: 8px 12px; text-align: left; }}
+th {{ background: #f0f0f0; }}
+code {{ background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-family: 'SF Mono', Menlo, monospace; font-size: 0.92em; }}
+pre code {{ display: block; padding: 12px; overflow-x: auto; }}
+blockquote {{ border-left: 4px solid #999; padding-left: 16px; color: #666; margin: 16px 0; }}
+hr {{ border: none; border-top: 1px solid #ccc; margin: 32px 0; }}
+ul, ol {{ padding-left: 24px; }}
+li {{ margin: 4px 0; }}
+</style>
+</head>
+<body>
+{html_body}
+</body>
+</html>
+"""
+    return html_full
+
+
+def extract_title_from_md(md_path):
+    with open(md_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("# "):
+                return line[2:].strip()
+            if line.startswith("## "):
+                return line[3:].strip()
+    return Path(md_path).stem
+
+
+def upload_new_doc(drive, html, title, folder_id=None):
+    metadata = {
+        "name": title,
+        "mimeType": "application/vnd.google-apps.document",
+    }
+    if folder_id:
+        metadata["parents"] = [folder_id]
+    media = MediaIoBaseUpload(
+        io.BytesIO(html.encode("utf-8")),
+        mimetype="text/html",
+        resumable=False,
+    )
+    try:
+        result = drive.files().create(
+            body=metadata,
+            media_body=media,
+            fields="id,webViewLink,name",
+        ).execute()
+    except HttpError as e:
+        print(f"ERROR: Drive files.create failed: {e}", file=sys.stderr)
+        sys.exit(4)
+    return {
+        "doc_id": result["id"],
+        "doc_url": result.get("webViewLink") or f"https://docs.google.com/document/d/{result['id']}",
+        "title": result.get("name", title),
+        "updated": False,
+    }
+
+
+def update_doc(drive, html, doc_id):
+    media = MediaIoBaseUpload(
+        io.BytesIO(html.encode("utf-8")),
+        mimetype="text/html",
+        resumable=False,
+    )
+    try:
+        result = drive.files().update(
+            fileId=doc_id,
+            media_body=media,
+            fields="id,webViewLink,name",
+        ).execute()
+    except HttpError as e:
+        print(f"ERROR: Drive files.update failed: {e}", file=sys.stderr)
+        sys.exit(5)
+    return {
+        "doc_id": result["id"],
+        "doc_url": result.get("webViewLink") or f"https://docs.google.com/document/d/{result['id']}",
+        "title": result.get("name"),
+        "updated": True,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("md_path", help="Path to markdown file")
+    ap.add_argument("--title", help="Override document title")
+    ap.add_argument("--folder-id", help="Drive folder ID")
+    ap.add_argument("--update-doc-id", help="Update existing Doc")
+    ap.add_argument("--json", action="store_true", help="Output as JSON")
+    args = ap.parse_args()
+
+    if not os.path.exists(args.md_path):
+        print(f"ERROR: {args.md_path} not found", file=sys.stderr)
+        sys.exit(1)
+
+    html = md_to_html(args.md_path)
+    drive = get_drive_service()
+
+    if args.update_doc_id:
+        result = update_doc(drive, html, args.update_doc_id)
+    else:
+        title = args.title or extract_title_from_md(args.md_path)
+        folder_id = args.folder_id or DEFAULT_FOLDER_ID
+        result = upload_new_doc(drive, html, title, folder_id)
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(result["doc_url"])
+
+
+if __name__ == "__main__":
+    main()

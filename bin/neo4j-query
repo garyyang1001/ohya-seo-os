@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Closed-loop spec ref: §3.1 — Neo4j wrapper for ohya-neo4j Docker container.
+#
+# Configure via env vars (don't hardcode secrets in this file):
+#   NEO4J_CONTAINER  — docker container name (default: ohya-neo4j)
+#   NEO4J_USER       — neo4j username (default: neo4j)
+#   NEO4J_PASS       — neo4j password (REQUIRED — set in your shell or .envrc)
+#
+# Example:
+#   export NEO4J_PASS="$(cat ~/.credentials/neo4j-password)"
+
+set -euo pipefail
+NEO4J_CONTAINER="${NEO4J_CONTAINER:-ohya-neo4j}"
+NEO4J_USER="${NEO4J_USER:-neo4j}"
+
+if [ -z "${NEO4J_PASS:-}" ]; then
+  echo "ERROR: NEO4J_PASS env var is required." >&2
+  echo "  export NEO4J_PASS=\"\$(cat ~/.credentials/neo4j-password)\"" >&2
+  exit 2
+fi
+
+docker exec "$NEO4J_CONTAINER" cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASS" --format plain "$1"

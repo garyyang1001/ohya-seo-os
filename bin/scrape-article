@@ -1,0 +1,354 @@
+#!/usr/bin/env python3.11
+"""
+scrape-article — ohya.co 文章 scraper (Payload CMS API → Neo4j)
+
+Usage:
+  scrape-article <url>              # scrape 單篇
+  scrape-article --all              # scrape 所有 posts
+  scrape-article --status           # 顯示 Neo4j 狀態
+
+Neo4j: bolt://localhost:7690 (ohya-neo4j container)
+"""
+
+import sys, os, re, json, subprocess, argparse
+from urllib.parse import urlparse, unquote
+from datetime import datetime, timezone
+
+try:
+    from bs4 import BeautifulSoup
+    from neo4j import GraphDatabase
+except ImportError:
+    print("ERROR: pip install beautifulsoup4 lxml neo4j", file=sys.stderr)
+    sys.exit(1)
+
+NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://localhost:7690")
+NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
+NEO4J_PASS = os.environ.get("NEO4J_PASS")
+if not NEO4J_PASS:
+    print("ERROR: NEO4J_PASS env var is required (export it in your shell or .envrc)", file=sys.stderr)
+    sys.exit(2)
+
+
+def normalize(text):
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def canonicalize_url(url):
+    if not url:
+        return url
+    url = re.sub(r"[?#].*$", "", url)
+    url = unquote(url)
+    if not url.endswith("/"):
+        url += "/"
+    return url
+
+
+def fetch_all_posts():
+    """Get all posts from Payload CMS API (paginated)."""
+    all_posts = []
+    page = 1
+    while True:
+        result = subprocess.run(
+            ["curl", "-s", "-g", "--max-time", "30",
+             f"https://ohya.co/api/posts?limit=100&page={page}&depth=0"],
+            capture_output=True, text=True, timeout=40,
+        )
+        if result.returncode != 0:
+            break
+        data = json.loads(result.stdout)
+        docs = data.get("docs", [])
+        all_posts.extend(docs)
+        if page >= data.get("totalPages", 1):
+            break
+        page += 1
+    return all_posts
+
+
+def fetch_single_post(url):
+    """Get single post by URL slug."""
+    slug = urlparse(url).path.strip("/").split("/")[-1]
+    result = subprocess.run(
+        ["curl", "-s", "-g", "--max-time", "20",
+         f"https://ohya.co/api/posts?where[slug][equals]={slug}&limit=1"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        return None
+    data = json.loads(result.stdout)
+    docs = data.get("docs", [])
+    return docs[0] if docs else None
+
+
+def parse_post(post):
+    """Parse Payload CMS post into article dict."""
+    title = post.get("title", "").strip()
+    content_html = post.get("content_html", "")
+    excerpt = post.get("excerpt", "") or ""
+    slug = post.get("slug", "")
+    url = canonicalize_url(f"https://ohya.co/blog/{slug}")
+
+    published_at = post.get("publishedAt", "") or ""
+    updated_at = post.get("updatedAt", "") or ""
+
+    # Parse HTML
+    soup = BeautifulSoup(content_html, "lxml") if content_html else BeautifulSoup("", "lxml")
+
+    # Headings
+    headings = []
+    for h in soup.find_all(["h2", "h3"]):
+        txt = h.get_text(strip=True)
+        if txt:
+            headings.append({"level": int(h.name[1]), "text": txt})
+
+    # Internal links
+    internal_links = []
+    seen = set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if not href or href.startswith("#") or href.startswith("mailto:"):
+            continue
+        if "ohya.co" not in href and not href.startswith("/"):
+            continue
+        if href.startswith("/"):
+            target_url = f"https://ohya.co{href}"
+        else:
+            target_url = href
+        target_url = canonicalize_url(target_url)
+        if target_url.rstrip("/") == url.rstrip("/"):
+            continue
+        if "/category/" in target_url or "/tag/" in target_url:
+            continue
+        anchor = a.get_text(strip=True)[:200]
+        if not anchor:
+            continue
+        pair = (target_url, anchor)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        internal_links.append({"target_url": target_url, "anchor_text": anchor})
+
+    # Body text
+    for s in soup(["script", "style", "nav", "footer"]):
+        s.decompose()
+    body_text = soup.get_text(separator="\n", strip=True)
+    body_text = re.sub(r"\n\s*\n", "\n\n", body_text)
+    word_count = len(body_text)  # Chinese chars as word count
+
+    # Category
+    category_slug = ""
+    category_name = ""
+    cats = post.get("categories", [])
+    if cats:
+        if isinstance(cats[0], dict):
+            category_slug = cats[0].get("slug", "")
+            category_name = cats[0].get("name", "")
+        elif isinstance(cats[0], int):
+            # depth=0 returns IDs only
+            pass
+
+    return {
+        "url": url,
+        "slug": slug,
+        "title": title,
+        "description": excerpt[:500],
+        "published_at": published_at,
+        "updated_at": updated_at,
+        "word_count": word_count,
+        "headings": headings,
+        "body_text": body_text,
+        "category_slug": category_slug,
+        "category_name": category_name,
+        "internal_links": internal_links,
+    }
+
+
+def extract_topics_entities(article):
+    """Simple deterministic extraction for AI/digital marketing domain."""
+    body = article["body_text"].lower()
+    title = article["title"].lower()
+    text = f"{title} {body}"
+
+    topics = set()
+    for h in article["headings"]:
+        topics.add(h["text"])
+    topics.add(article["title"])
+
+    entities = []
+    entity_map = {
+        # AI Models & Tools
+        ("ChatGPT", "AI_Tool"): ["chatgpt", "gpt-4", "gpt-5"],
+        ("Claude", "AI_Tool"): ["claude", "anthropic"],
+        ("Gemini", "AI_Tool"): ["gemini", "google ai"],
+        ("DeepSeek", "AI_Tool"): ["deepseek"],
+        ("OpenClaw", "Product"): ["openclaw", "clawdbot"],
+        ("n8n", "Tool"): ["n8n"],
+        # Platforms
+        ("WordPress", "Platform"): ["wordpress"],
+        ("Payload CMS", "Platform"): ["payload"],
+        ("Zeabur", "Platform"): ["zeabur"],
+        # Concepts
+        ("SEO", "Concept"): ["seo", "搜尋引擎優化"],
+        ("MCP", "Concept"): ["mcp", "model context protocol"],
+        ("AI Agent", "Concept"): ["ai agent", "ai 助理"],
+        ("GEO", "Concept"): ["geo", "generative engine optimization"],
+        ("AEO", "Concept"): ["aeo", "answer engine"],
+        # Services
+        ("好事發生數位", "Organization"): ["好事發生", "ohya"],
+        ("Google", "Organization"): ["google"],
+        # Industries
+        ("數位行銷", "Industry"): ["數位行銷", "digital marketing"],
+        ("電商", "Industry"): ["電商", "e-commerce"],
+    }
+
+    for (name, etype), keywords in entity_map.items():
+        for kw in keywords:
+            if kw in text:
+                entities.append({"name": name, "type": etype})
+                break
+
+    return {"topics": list(topics), "entities": entities}
+
+
+def write_neo4j(article, extraction):
+    """Write article + entities + topics to Neo4j."""
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASS),
+                                  notifications_min_severity="OFF")
+    try:
+        with driver.session() as session:
+            session.run("""
+                MERGE (a:Article {url: $url})
+                SET a.slug = $slug, a.title = $title,
+                    a.description = $description,
+                    a.published_at = CASE WHEN $pub <> '' THEN datetime($pub) ELSE NULL END,
+                    a.updated_at = CASE WHEN $upd <> '' THEN datetime($upd) ELSE NULL END,
+                    a.word_count = $wc, a.scraped_at = datetime()
+            """, url=article["url"], slug=article["slug"], title=article["title"],
+                description=article["description"], pub=article["published_at"] or "",
+                upd=article["updated_at"] or "", wc=article["word_count"])
+
+            session.run("""
+                MATCH (a:Article {url: $url})-[r:HAS_HEADING]->(h:Heading)
+                DELETE r, h
+            """, url=article["url"])
+            for h in article["headings"]:
+                session.run("""
+                    MATCH (a:Article {url: $url})
+                    CREATE (h:Heading {text: $text, level: $level})
+                    CREATE (a)-[:HAS_HEADING]->(h)
+                """, url=article["url"], text=h["text"], level=h["level"])
+
+            if article["category_slug"]:
+                session.run("""
+                    MERGE (c:Category {slug: $slug})
+                    ON CREATE SET c.name = $name
+                    WITH c MATCH (a:Article {url: $url})
+                    MERGE (a)-[:IN_CATEGORY]->(c)
+                """, slug=article["category_slug"], name=article["category_name"],
+                    url=article["url"])
+
+            for topic in extraction.get("topics", []):
+                session.run("""
+                    MERGE (t:Topic {name_normalized: $norm})
+                    ON CREATE SET t.name = $name
+                    WITH t MATCH (a:Article {url: $url})
+                    MERGE (a)-[:MENTIONS]->(t)
+                """, norm=normalize(topic), name=topic, url=article["url"])
+
+            for ent in extraction.get("entities", []):
+                session.run("""
+                    MERGE (e:Entity {name_normalized: $norm, type: $type})
+                    ON CREATE SET e.name = $name
+                    WITH e MATCH (a:Article {url: $url})
+                    MERGE (a)-[:MENTIONS]->(e)
+                """, norm=normalize(ent["name"]), type=ent["type"],
+                    name=ent["name"], url=article["url"])
+
+            for link in article.get("internal_links", []):
+                session.run("""
+                    MATCH (src:Article {url: $src_url})
+                    OPTIONAL MATCH (target:Article {url: $target_url})
+                    WITH src, target WHERE target IS NOT NULL
+                    MERGE (src)-[r:LINKS_TO]->(target)
+                    SET r.anchor_text = $anchor
+                """, target_url=link["target_url"], src_url=article["url"],
+                    anchor=link["anchor_text"])
+    finally:
+        driver.close()
+
+
+def show_status():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASS),
+                                  notifications_min_severity="OFF")
+    try:
+        with driver.session() as session:
+            print("== Article counts ==")
+            for r in session.run("""
+                MATCH (a:Article) WHERE a.scraped_at IS NOT NULL
+                RETURN count(a) AS articles
+            """):
+                print(f"  Articles = {r['articles']}")
+            print("\n== Other counts ==")
+            for r in session.run("""
+                CALL { MATCH (e:Entity) RETURN 'Entity' AS k, count(e) AS c }
+                RETURN k, c
+                UNION
+                CALL { MATCH (t:Topic) RETURN 'Topic' AS k, count(t) AS c }
+                RETURN k, c
+                UNION
+                CALL { MATCH (h:Heading) RETURN 'Heading' AS k, count(h) AS c }
+                RETURN k, c
+                UNION
+                CALL { MATCH (c:Category) RETURN 'Category' AS k, count(c) AS c }
+                RETURN k, c
+            """):
+                print(f"  {r['k']:8} = {r['c']}")
+    finally:
+        driver.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("url", nargs="?")
+    ap.add_argument("--all", action="store_true", help="scrape all posts")
+    ap.add_argument("--status", action="store_true")
+    args = ap.parse_args()
+
+    if args.status:
+        show_status()
+        return
+
+    if args.all:
+        posts = fetch_all_posts()
+        print(f"Found {len(posts)} posts", file=sys.stderr)
+        for i, post in enumerate(posts):
+            article = parse_post(post)
+            extraction = extract_topics_entities(article)
+            print(f"[{i+1}/{len(posts)}] {article['slug']}: "
+                  f"{len(article['headings'])} headings, "
+                  f"{len(extraction['entities'])} entities, "
+                  f"{len(extraction['topics'])} topics, "
+                  f"{len(article['internal_links'])} links",
+                  file=sys.stderr)
+            write_neo4j(article, extraction)
+        print(f"✅ Done: {len(posts)} articles scraped.", file=sys.stderr)
+        show_status()
+        return
+
+    if not args.url:
+        ap.error("URL required, or use --all / --status")
+
+    post = fetch_single_post(args.url)
+    if not post:
+        print(f"Not found: {args.url}", file=sys.stderr)
+        sys.exit(1)
+    article = parse_post(post)
+    extraction = extract_topics_entities(article)
+    print(f"Title: {article['title']}")
+    print(f"Headings: {len(article['headings'])}, Entities: {len(extraction['entities'])}, "
+          f"Topics: {len(extraction['topics'])}, Links: {len(article['internal_links'])}")
+    write_neo4j(article, extraction)
+    print("✅ Written to Neo4j")
+
+
+if __name__ == "__main__":
+    main()

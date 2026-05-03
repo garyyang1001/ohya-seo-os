@@ -1,0 +1,106 @@
+#!/Users/garyyang/clients/ohya/venv/bin/python
+"""seo-performance-compare — 從 performance_snapshots 找出值得 follow-up 的文章.
+
+Usage:
+  seo-performance-compare list [--bucket B] [--limit N]
+  seo-performance-compare slug <slug>             # 單篇歷史軌跡
+  seo-performance-compare summary                  # 整體 bucket 分布
+
+Read-only against seo_os.performance_snapshots.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path('/Users/garyyang/clients/ohya')
+sys.path.insert(0, str(ROOT / 'lib'))
+import seo_os_db  # noqa: E402
+
+
+def cmd_list(args):
+    where = ["period_days = 28"]
+    params = []
+    if args.bucket:
+        where.append("bucket = %s")
+        params.append(args.bucket)
+    rows = seo_os_db.query_json(
+        f"""
+        SELECT DISTINCT ON (slug) slug, url, snapshot_date, bucket,
+               clicks, impressions, avg_position, priority_score,
+               clicks_delta, impressions_delta, position_delta
+        FROM seo_os.performance_snapshots
+        WHERE {' AND '.join(where)}
+        ORDER BY slug, snapshot_date DESC
+        """,
+        params,
+    )
+    rows.sort(key=lambda r: -(r.get("priority_score") or 0))
+    print(json.dumps({
+        "ok": True,
+        "filter": {"bucket": args.bucket, "period_days": 28},
+        "count": len(rows[: args.limit]),
+        "rows": rows[: args.limit],
+        "secret_redacted": True,
+    }, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_slug(args):
+    rows = seo_os_db.query_json(
+        """
+        SELECT snapshot_date, period_days, clicks, impressions, ctr, avg_position,
+               clicks_delta, impressions_delta, position_delta, bucket, priority_score
+        FROM seo_os.performance_snapshots
+        WHERE slug=%s ORDER BY snapshot_date DESC, period_days
+        """,
+        [args.slug],
+    )
+    print(json.dumps({
+        "ok": True, "slug": args.slug, "history": rows,
+        "secret_redacted": True,
+    }, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_summary(args):
+    rows = seo_os_db.query_json(
+        """
+        SELECT bucket, count(*) AS n
+        FROM (
+            SELECT DISTINCT ON (slug) slug, bucket
+            FROM seo_os.performance_snapshots
+            WHERE period_days=28
+            ORDER BY slug, snapshot_date DESC
+        ) latest
+        GROUP BY bucket ORDER BY n DESC
+        """,
+    )
+    print(json.dumps({
+        "ok": True, "summary": rows, "total_articles": sum(r["n"] for r in rows),
+        "secret_redacted": True,
+    }, ensure_ascii=False, indent=2, default=str))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    lp = sp.add_parser("list")
+    lp.add_argument("--bucket", choices=["healthy", "decaying", "almost_there", "stale", "zombie", "unranked", "new", "needs_review"])
+    lp.add_argument("--limit", type=int, default=20)
+    lp.set_defaults(func=cmd_list)
+
+    sg = sp.add_parser("slug")
+    sg.add_argument("slug")
+    sg.set_defaults(func=cmd_slug)
+
+    sm = sp.add_parser("summary")
+    sm.set_defaults(func=cmd_summary)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
