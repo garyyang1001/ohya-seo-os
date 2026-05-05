@@ -56,12 +56,30 @@ FORBIDDEN:
 - Never invent missing image/logo/category/author IDs; if unresolved, report a blocker.
 
 DEFAULT WRITE PATH:
-- Use Payload's authenticated API / Payload SDK path, not direct SQL.
+- For Hermes-created CMS draft writes and published-content corrections, use the Hermes-only HMAC endpoint:
+  - `POST https://ohya.co/api/hermes/cms-draft-patch`
+  - Secret source: `HERMES_CMS_DRAFT_SECRET` from `~/.credentials/payload-hermes.env` or process env.
+  - Sign the exact raw JSON body with HMAC-SHA256 over `<timestamp>.<raw_body>`.
+  - Required headers: `content-type: application/json`, `x-hermes-cms-timestamp`, `x-hermes-cms-signature`.
+  - Never print the secret or signature.
+- Do not run the public Payload REST login flow for Hermes writes; Cloudflare may challenge it and it is not the approved integration path.
+- Do not direct SQL update Payload or Zeabur PostgreSQL.
 - Posts collection path is `posts`.
 - Safe create mode is draft-only: data must contain `_status: "draft"`.
 - Current repo frontend prefers `content_html` over Lexical `content`; set both when building draft payload:
   - `content_html`: HTML converted from approved markdown.
   - `content`: minimal richText fallback object wrapping the same HTML.
+
+HERMES HMAC BODY SHAPE:
+- Required keys:
+  - `approval_id`
+  - `approval_action`
+  - `post_id`
+  - `slug`
+  - `allowed_fields`
+  - `data`
+- For `create_cms_draft`, `allowed_fields` may only include `title`, `excerpt`, `content_html`, `content`, `_status`; `data._status` must be `"draft"`.
+- For `published_content_correction`, `allowed_fields` may only include `content_html`, `content`; preserve `_status=published`.
 
 REQUIRED INPUT FILES FOR A NEW ARTICLE DRAFT:
 - `03-final.md`

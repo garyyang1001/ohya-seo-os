@@ -19,7 +19,7 @@ Allowed:
 - Read public Payload API endpoints for categories/authors.
 - Run `/Users/garyyang/clients/ohya/bin/cms-draft-validate`.
 - Prepare candidate draft payload.
-- Create/update Payload `posts` as `_status=draft` when explicit approved draft gate is provided.
+- Create/update Payload `posts` as `_status=draft` when explicit approved draft gate is provided, using the Hermes HMAC endpoint.
 - Publish a specific existing Payload `posts` document only when explicit approved publish gate is provided and the exact `post_id` + expected `slug` match the existing document.
 - Correct a specific already-published Payload `posts` document only when explicit `published_content_correction` gate is provided, exact `post_id` + expected `slug` match, and the patch is limited to the approved fields/scope.
 
@@ -32,6 +32,7 @@ Forbidden:
 - Modify Zeabur env vars.
 - Print secrets or connection strings.
 - Invent category / media / author IDs.
+- Run the public Payload REST login flow for Hermes writes.
 
 ## Required inputs
 
@@ -70,6 +71,43 @@ approval_id
   - `content_html`: HTML converted from approved markdown
   - `content`: minimal richText fallback
 - Current Posts collection has no first-class `canonicalUrl` or `structuredData` field. Canonical is route-derived via `/blog/{slug}`; schema should remain an artifact until a schema field/rendering layer is added.
+
+## Hermes Payload write path
+
+Use this endpoint for approved draft writes and published-content corrections:
+
+```text
+POST https://ohya.co/api/hermes/cms-draft-patch
+```
+
+Authentication:
+- Load `HERMES_CMS_DRAFT_SECRET` from `~/.credentials/payload-hermes.env` or process env.
+- Build the exact raw JSON body first.
+- `timestamp = current unix seconds`.
+- `signature = HMAC-SHA256(secret, "<timestamp>.<raw_body>")`.
+- Send headers: `content-type: application/json`, `x-hermes-cms-timestamp`, `x-hermes-cms-signature`.
+- Never print the secret or signature.
+
+Body:
+
+```json
+{
+  "approval_id": "approved UUID from seo_os.approvals",
+  "approval_action": "create_cms_draft",
+  "post_id": 129,
+  "slug": "expected-post-slug",
+  "allowed_fields": ["title", "excerpt", "content_html", "content", "_status"],
+  "data": {
+    "title": "approved title",
+    "excerpt": "approved excerpt",
+    "content_html": "<p>approved body</p>",
+    "content": { "root": { "type": "root", "children": [] } },
+    "_status": "draft"
+  }
+}
+```
+
+For `published_content_correction`, `allowed_fields` must be limited to `content_html` and `content`; preserve the existing published status.
 
 ## Pre-write gate
 

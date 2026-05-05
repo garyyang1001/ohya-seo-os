@@ -46,15 +46,34 @@ PRIORITY_ORDER = {"urgent": 0, "high": 1, "medium": 2, "low": 3}
 def fetch_pending_tasks(limit: int) -> list[dict]:
     rows = seo_os_db.query_json(
         """
-        SELECT id, type, status, priority, slug, assigned_agent, input_summary, metadata, created_at
-        FROM seo_os.tasks
-        WHERE status = 'pending' AND assigned_agent IS NOT NULL
+        SELECT
+          t.id, t.type, t.status, t.priority, t.slug, t.payload_post_id,
+          t.assigned_agent, t.input_summary,
+          CASE
+            WHEN approved_gate.id IS NULL THEN t.metadata
+            ELSE t.metadata || jsonb_build_object(
+              'approval_id', approved_gate.id::text,
+              'approval_action', approved_gate.action
+            )
+          END AS metadata,
+          t.created_at
+        FROM seo_os.tasks t
+        LEFT JOIN LATERAL (
+          SELECT a.id, a.action
+          FROM seo_os.approvals a
+          WHERE a.task_id = t.id
+            AND a.status = 'approved'
+            AND a.action IN ('create_cms_draft', 'published_content_correction')
+          ORDER BY a.decided_at DESC NULLS LAST, a.created_at DESC
+          LIMIT 1
+        ) approved_gate ON t.type = 'cms_draft'
+        WHERE t.status = 'pending' AND t.assigned_agent IS NOT NULL
         ORDER BY
-          CASE priority
+          CASE t.priority
             WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
             WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4
           END,
-          created_at ASC
+          t.created_at ASC
         LIMIT %s
         """,
         [limit],
@@ -108,11 +127,28 @@ def build_prompt_for_task(task: dict) -> str:
         return f"對 slug=`{slug}` 掃 keyword cannibalization，找出跟它打架的其他文章，產 cannibalization-report.json。{common_footer}"
     if task_type == "cms_draft":
         patch_path = metadata.get("patch_plan_path", "(see metadata.patch_plan_artifact_id)")
-        post_id = task.get("payload_post_id") or "(new draft)"
+        post_id = task.get("payload_post_id")
+        approval_id = metadata.get("approval_id")
+        approval_action = metadata.get("approval_action") or "create_cms_draft"
+        if not approval_id or not post_id:
+            return (
+                f"BLOCKER: cms_draft task lacks required Payload gate context. "
+                f"approval_id={approval_id or '(missing)'}, post_id={post_id or '(missing)'}, slug=`{slug}`. "
+                f"Do not write Payload. Report missing gate context and mark task failed with root cause."
+                f"{common_footer}"
+            )
         return (
-            f"從 patch_plan {patch_path} 拿出建議內容變更，寫進 Payload draft（post id={post_id}, slug=`{slug}`）。"
-            f"用 ~/.credentials/payload-admin.env 載入 Payload credential 跑 login 拿 JWT。"
-            f"_status 必須 = 'draft'，禁止 publish。寫完回傳 admin URL + preview URL。"
+            f"從 patch_plan {patch_path} 拿出建議內容變更，寫進 Payload draft（post id={post_id}, slug=`{slug}`）。\n"
+            f"approval_id: {approval_id}\n"
+            f"approval_action: {approval_action}\n"
+            f"Payload write path: POST https://ohya.co/api/hermes/cms-draft-patch\n"
+            f"Auth: load HERMES_CMS_DRAFT_SECRET from ~/.credentials/payload-hermes.env or process env, "
+            f"sign the exact raw JSON body with HMAC-SHA256 over '<timestamp>.<raw_body>'.\n"
+            f"Required headers: content-type: application/json, x-hermes-cms-timestamp, x-hermes-cms-signature.\n"
+            f"Request body must include approval_id, approval_action, post_id={post_id}, slug=`{slug}`, "
+            f"allowed_fields=['title','excerpt','content_html','content','_status'], and data limited to those fields with _status='draft'.\n"
+            f"Do not use Payload REST auth credentials. Do not print the secret/signature. "
+            f"禁止 publish / deploy / migration / direct SQL。寫完回傳 admin URL + preview URL。"
             f"{common_footer}"
         )
     return f"處理 task type={task_type} slug={slug}。{summary}{common_footer}"
@@ -178,6 +214,7 @@ def cmd_list(args):
         "tasks": [
             {"id": str(r["id"]), "type": r["type"], "priority": r["priority"],
              "slug": r.get("slug"), "agent": r.get("assigned_agent"),
+             "payload_post_id": r.get("payload_post_id"),
              "summary": r.get("input_summary"), "created_at": r.get("created_at")}
             for r in rows
         ],

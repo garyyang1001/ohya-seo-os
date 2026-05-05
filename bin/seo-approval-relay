@@ -187,11 +187,17 @@ def _approve_cms_draft(approval_id, metadata, top_override):
     rows = seo_os_db.query_json(
         """
         UPDATE seo_os.tasks
-        SET status = 'pending', updated_at = now()
+        SET status = 'pending',
+            updated_at = now(),
+            metadata = metadata || jsonb_build_object(
+                'approval_id', %s,
+                'approval_action', %s,
+                'approved_payload_post_id', %s
+            )
         WHERE id = %s AND status = 'awaiting_approval'
         RETURNING id, slug, type
         """,
-        [cms_task_id],
+        [str(approval_id), "create_cms_draft", metadata.get("payload_post_id"), cms_task_id],
     )
     if not rows:
         return {"ok": False, "error": f"cms task not found / not awaiting_approval: {cms_task_id}"}
@@ -199,9 +205,14 @@ def _approve_cms_draft(approval_id, metadata, top_override):
     return {
         "ok": True, "subtype": "cms_draft",
         "cms_task_id": str(cms_task_id),
+        "approval_action": "create_cms_draft",
         "slug": rows[0]["slug"],
         "now_status": "pending (queue-pickup will dispatch cms-draft-executor)",
-        "audit_extra": {"unblocked_cms_task_id": str(cms_task_id)},
+        "audit_extra": {
+            "unblocked_cms_task_id": str(cms_task_id),
+            "approval_id": str(approval_id),
+            "approval_action": "create_cms_draft",
+        },
         "event_message": f"approved cms_draft on {rows[0]['slug']} → queued for cms-draft-executor",
     }
 
